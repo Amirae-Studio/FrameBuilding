@@ -17,6 +17,7 @@ const dracoLoader = new DRACOLoader();
 dracoLoader.setDecoderPath("https://www.gstatic.com/draco/versioned/decoders/1.5.5/");
 import { MM, DEFAULT_LAYER_COLORS, type CityControls, type BaseText } from "../../lib/studio";
 import { FRAME_DISPLAY } from "../../lib/frame";
+import { detectDown, uprightQuaternion } from "../../lib/orient";
 import {
   buildBaseStack,
   classifyFace,
@@ -336,16 +337,22 @@ function CityAssembly({
     });
 
     // Process STL layers
+    // Most STLs are Z-up (Blender), some arrive Y-up or on their side. Find the
+    // base across all parts together (they share one origin) and stand the whole
+    // model on it; for a normal Z-up file this is the usual -90° turn about X.
+    const stlGeoms = stlFiles
+      .map((_, i) => (Array.isArray(stls) ? stls[i] : stls) as THREE.BufferGeometry | undefined)
+      .filter((g): g is THREE.BufferGeometry => !!g?.attributes.position);
+    const upright = uprightQuaternion(
+      detectDown(stlGeoms.map((g) => (g.index ? g.toNonIndexed() : g).attributes.position.array))
+    );
+
     stlFiles.forEach((file, i) => {
       const geomObj = Array.isArray(stls) ? stls[i] : stls;
       if (geomObj) {
         const g = (geomObj as THREE.BufferGeometry).clone();
-        
-        // Blender uses Z as up and Y as forward. 
-        // Three.js uses Y as up and -Z as forward.
-        // Rotate -90 degrees around X to map Blender's coordinates to Three.js
-        g.rotateX(-Math.PI / 2);
-        
+        g.applyQuaternion(upright);
+
         g.computeVertexNormals();
         g.computeBoundingBox();
 

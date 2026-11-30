@@ -26,6 +26,27 @@ const ROWS = [
   { key: "open", label: "", h: 52 },
 ] as const;
 
+/**
+ * Tallest drawing the shared scale should fit. Looks for the biggest jump
+ * among the tallest few (mountains next to towers: 3776, 1947 → 599 m); if it's
+ * more than double, everything above the jump is a giant and left out.
+ */
+function outlierCut(tops: number[]) {
+  const sorted = tops.filter((t) => t > 0).sort((a, b) => b - a);
+  let jump = 1, at = -1;
+  for (let i = 0; i < Math.min(10, sorted.length - 1); i++) {
+    const r = sorted[i] / sorted[i + 1];
+    if (r > jump) {
+      jump = r;
+      at = i;
+    }
+  }
+  return jump > 2 ? sorted[at + 1] : sorted[0] ?? 0;
+}
+
+/** Widest any drawing may be, px: mountains, walls and flat pieces are far wider than they are tall. */
+const MAX_DRAW_W = 300;
+
 /** a round axis top and a grid step that gives 4–8 lines */
 function niceAxis(top: number) {
   const step = [10, 25, 50, 100, 200].find((s) => Math.ceil(top / s) <= 8) ?? 250;
@@ -79,8 +100,12 @@ export function StudioPicker({
     return list;
   }, [buildings, country, query, sort]);
 
-  // one scale for the whole lineup, fitted to what's currently shown
-  const axis = niceAxis(Math.max(60, ...items.map((i) => i.ext.top)));
+  // One scale for the whole lineup, fitted to what's currently shown. A giant
+  // (Mount Fuji next to towers) would shrink everything else to slivers, so
+  // anything more than twice the next tallest is left out of the scale and
+  // drawn shrunk to fit, marked "not to scale".
+  const scaleTop = outlierCut(items.map((i) => i.ext.top));
+  const axis = niceAxis(Math.max(60, scaleTop));
   const k = STAGE_H / axis.max;
   const ticks = Array.from({ length: axis.max / axis.step + 1 }, (_, i) => i * axis.step);
   // violet stage with a grid line every axis step, measured up from the ground
@@ -112,12 +137,7 @@ export function StudioPicker({
 
       {/* filters */}
       <div className="mx-auto mb-6 flex max-w-[1200px] flex-wrap items-center gap-3 px-[22px] md:px-16">
-        <div className="flex flex-wrap gap-2" role="group" aria-label="Filter by country">
-          <Chip on={!country} onClick={() => setCountry(null)} label="All" count={buildings.length} />
-          {countries.map(([c, n]) => (
-            <Chip key={c} on={country === c} onClick={() => setCountry(country === c ? null : c)} label={c} count={n} />
-          ))}
-        </div>
+        <CountryFilter countries={countries} total={buildings.length} value={country} onChange={setCountry} />
         <div className="flex flex-wrap items-center gap-3 md:ml-auto">
           <label className="flex h-[38px] items-center gap-2 border border-[var(--line-light)] bg-white px-3">
             <svg viewBox="0 0 24 24" className="h-3.5 w-3.5 fill-none stroke-[#8a8492]" strokeWidth="1.8" aria-hidden>
@@ -208,7 +228,10 @@ export function StudioPicker({
             />
             {items.map(({ b, profile, known, drawn, ext, art }) => {
               const ready = b.available !== false;
-              const colW = Math.max(MIN_COL, ext.width * k + 56);
+              // Too tall for the axis or too wide for a column: shrink it to fit, marked "not to scale".
+              const ki = Math.min(k, (axis.max * k) / ext.top, MAX_DRAW_W / ext.width);
+              const giant = ki < k * 0.999;
+              const colW = Math.max(MIN_COL, ext.width * ki + 56);
               return (
                 <button
                   key={b.slug}
@@ -225,17 +248,25 @@ export function StudioPicker({
                     <span className="absolute inset-0 transition-colors duration-300 group-hover:bg-white/[0.07] group-focus-visible:bg-white/[0.09]" />
                     <span
                       className="absolute left-1/2 -translate-x-1/2 whitespace-nowrap font-mono text-[8px] uppercase tracking-[0.14em] text-[#f6eaea] opacity-0 transition-opacity duration-300 group-hover:opacity-100 group-focus-visible:opacity-100"
-                      style={{ bottom: ext.top * k + 10 }}
+                      style={{ bottom: ext.top * ki + 10 }}
                     >
                       {known ? `${profile.height} m` : "Height n/a"}
                     </span>
+                    {giant && (
+                      <span
+                        className="absolute left-1/2 top-2 -translate-x-1/2 whitespace-nowrap border border-[#f6eaea]/40 bg-[#f6eaea]/10 px-1.5 py-[3px] font-mono text-[7.5px] uppercase tracking-[0.14em] text-[#f6eaea]"
+                        title={`Shown at ${Math.round((ki / k) * 100)}% — at the lineup's scale it would be ${Math.round(ext.top)} m tall`}
+                      >
+                        Not to scale · {Math.round(ki / k * 100)}%
+                      </span>
+                    )}
                     <div
                       className={`relative transition-[color,transform] duration-300 [&_svg]:block [&_svg]:h-full [&_svg]:w-full ${
                         ready
                           ? "text-[#f6eaea] group-hover:-translate-y-1 group-hover:text-[#f29bb7] group-focus-visible:text-[#f29bb7]"
                           : "text-[#f6eaea]/35"
                       } ${drawn ? "" : "opacity-70"}`}
-                      style={{ width: ext.width * k, height: ext.top * k }}
+                      style={{ width: ext.width * ki, height: ext.top * ki }}
                       dangerouslySetInnerHTML={{ __html: art }}
                     />
                   </div>
@@ -298,6 +329,116 @@ export function StudioPicker({
           <span className="fb-hint m-0 sm:ml-auto">
             {items.length} building{items.length === 1 ? "" : "s"} · drawn to scale · drag or use the arrows to scroll
           </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Countries with the most buildings shown as chips; the rest live in a searchable list. */
+const TOP_COUNTRIES = 6;
+
+function CountryFilter({
+  countries,
+  total,
+  value,
+  onChange,
+}: {
+  countries: [string, number][];
+  total: number;
+  value: string | null;
+  onChange: (c: string | null) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [q, setQ] = useState("");
+  const ref = useRef<HTMLDivElement>(null);
+  const top = countries.slice(0, TOP_COUNTRIES);
+  const rest = countries.length - top.length;
+  const pickedElsewhere = value && !top.some(([c]) => c === value) ? countries.find(([c]) => c === value) : null;
+
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent) => {
+      if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setOpen(false);
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const listed = countries
+    .filter(([c]) => c.toLowerCase().includes(q.trim().toLowerCase()))
+    .sort((a, b) => a[0].localeCompare(b[0]));
+
+  const pick = (c: string | null) => {
+    onChange(c);
+    setOpen(false);
+    setQ("");
+  };
+
+  return (
+    <div ref={ref} className="relative flex flex-wrap items-center gap-2" role="group" aria-label="Filter by country">
+      <Chip on={!value} onClick={() => pick(null)} label="All" count={total} />
+      {top.map(([c, n]) => (
+        <Chip key={c} on={value === c} onClick={() => pick(value === c ? null : c)} label={c} count={n} />
+      ))}
+      {pickedElsewhere && <Chip on onClick={() => pick(null)} label={pickedElsewhere[0]} count={pickedElsewhere[1]} />}
+      {rest > 0 && (
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          aria-expanded={open}
+          className={`flex h-[38px] items-center gap-2 border border-dashed px-4 font-mono text-[8.5px] uppercase tracking-[0.14em] transition-colors ${
+            open ? "border-ink bg-white text-ink" : "border-[var(--line-light)] text-[#8a8492] hover:border-ink hover:text-ink"
+          }`}
+        >
+          + {rest} more {rest === 1 ? "country" : "countries"}
+          <svg viewBox="0 0 12 12" className={`h-2.5 w-2.5 fill-none stroke-current transition-transform ${open ? "rotate-180" : ""}`} strokeWidth="1.6" aria-hidden>
+            <path d="M2.5 4.5 6 8l3.5-3.5" />
+          </svg>
+        </button>
+      )}
+
+      {open && (
+        <div className="absolute left-0 top-[calc(100%+8px)] z-40 w-[min(620px,calc(100vw-44px))] border border-[var(--line-light)] bg-white p-4 shadow-[0_18px_40px_rgba(30,25,80,.18)]">
+          <label className="mb-3 flex h-[38px] items-center gap-2 border border-[var(--line-light)] px-3 focus-within:border-ink">
+            <svg viewBox="0 0 24 24" className="h-3.5 w-3.5 fill-none stroke-[#8a8492]" strokeWidth="1.8" aria-hidden>
+              <circle cx="11" cy="11" r="6.5" />
+              <path d="M16 16l4 4" strokeLinecap="round" />
+            </svg>
+            <input
+              autoFocus
+              value={q}
+              onChange={(e) => setQ(e.target.value)}
+              placeholder={`Find one of ${countries.length} countries`}
+              aria-label="Find a country"
+              className="w-full bg-transparent text-[13px] text-ink outline-none placeholder:text-[#a9a6ab]"
+            />
+          </label>
+          {listed.length === 0 ? (
+            <p className="m-0 py-6 text-center text-[13px] text-[#8a8492]">No country matches “{q}”.</p>
+          ) : (
+            <ul className="m-0 grid max-h-[300px] list-none grid-cols-2 gap-x-4 overflow-y-auto p-0 sm:grid-cols-3">
+              {listed.map(([c, n]) => (
+                <li key={c}>
+                  <button
+                    type="button"
+                    onClick={() => pick(c)}
+                    className={`flex w-full items-center justify-between gap-2 border-b border-[var(--line-light)] py-2 text-left text-[12.5px] transition-colors ${
+                      value === c ? "text-rose" : "text-ink hover:text-rose"
+                    }`}
+                  >
+                    <span className="truncate">{c}</span>
+                    <span className="font-mono text-[10px] text-[#8a8492]">{n}</span>
+                  </button>
+                </li>
+              ))}
+            </ul>
+          )}
         </div>
       )}
     </div>

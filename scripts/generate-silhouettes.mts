@@ -12,7 +12,7 @@
  *
  * The model's top is scaled to the building's full height in metres (spire /
  * antenna included). That comes from --top, else TOP_M below, else the
- * buildings.height_m column.
+ * buildings.height_m column, else 400 m.
  *
  * Usage:
  *   pnpm silhouettes                      all building folders
@@ -26,6 +26,8 @@ import * as fs from "fs";
 import * as path from "path";
 import { S3Client, GetObjectCommand, PutObjectCommand, ListObjectsV2Command } from "@aws-sdk/client-s3";
 import { NodeIO } from "@gltf-transform/core";
+import * as THREE from "three";
+import { detectDown, zUpQuaternion } from "../lib/orient";
 
 // Full drawn height (incl. spire / antenna) for buildings whose model includes one.
 const TOP_M: Record<string, number> = {
@@ -38,6 +40,9 @@ const TOP_M: Record<string, number> = {
 
 // Camera angle (degrees about the vertical) where the default front view hides detail.
 const ANGLE_DEG: Record<string, number> = {};
+
+/** Height used when a building has none (no --top, TOP_M entry or buildings.height_m). */
+const DEFAULT_TOP_M = 400;
 
 const RES = 1400; // raster rows from ground to top
 const EPS_PX = 0.9; // outline simplification tolerance, in raster pixels
@@ -82,17 +87,32 @@ async function download(key: string): Promise<Uint8Array> {
   return new Uint8Array(await res.Body!.transformToByteArray());
 }
 
-/** slug → model keys, from <city>/<slug>/<file>.stl|glb */
-function groupModels(keys: string[]): Map<string, string[]> {
-  const out = new Map<string, string[]>();
+/** slug → (city folder → model keys), from <city>/<slug>/<file>.stl|glb */
+function groupModels(keys: string[]): Map<string, Map<string, string[]>> {
+  const out = new Map<string, Map<string, string[]>>();
   for (const key of keys) {
     if (SKIP_PREFIXES.some((p) => key.startsWith(p)) || !/\.(stl|glb)$/i.test(key)) continue;
     const parts = key.split("/");
     if (parts.length < 3) continue;
     const slug = parts[parts.length - 2];
-    out.set(slug, [...(out.get(slug) ?? []), key]);
+    const city = parts.slice(0, -2).join("/");
+    const byCity = out.get(slug) ?? new Map<string, string[]>();
+    byCity.set(city, [...(byCity.get(city) ?? []), key]);
+    out.set(slug, byCity);
   }
   return out;
+}
+
+/**
+ * The model the Studio actually loads: <city_slug>/<slug>/ from the buildings
+ * table. A leftover folder with the same slug under another city (an old
+ * placeholder) must not be merged in.
+ */
+function pickModel(slug: string, byCity: Map<string, string[]>, citySlug: string | null): string[] | null {
+  if (citySlug && byCity.has(citySlug)) return byCity.get(citySlug)!;
+  if (byCity.size === 1) return [...byCity.values()][0];
+  console.warn(`✗ ${slug}: models under several cities (${[...byCity.keys()].join(", ")}), none matches the DB city — skipped`);
+  return null;
 }
 
 // ─── geometry ────────────────────────────────────────────────────────────────
@@ -259,15 +279,16 @@ function toSvg(loops: [number, number][][], W: number, H: number, topM: number, 
 
 // ─── main ────────────────────────────────────────────────────────────────────
 
-async function heightFromDb(slug: string): Promise<number | null> {
+/** Height and city folder from the buildings table. */
+async function buildingRow(slug: string): Promise<{ height: number | null; city: string | null }> {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL, key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
-  if (!url || !key) return null;
+  if (!url || !key) return { height: null, city: null };
   try {
-    const res = await fetch(`${url}/rest/v1/buildings?slug=eq.${encodeURIComponent(slug)}&select=height_m`, { headers: { apikey: key } });
+    const res = await fetch(`${url}/rest/v1/buildings?slug=eq.${encodeURIComponent(slug)}&select=height_m,city_slug`, { headers: { apikey: key } });
     const rows = res.ok ? await res.json() : [];
-    return rows[0]?.height_m ? Number(rows[0].height_m) : null;
+    return { height: rows[0]?.height_m ? Number(rows[0].height_m) : null, city: rows[0]?.city_slug ?? null };
   } catch {
-    return null;
+    return { height: null, city: null };
   }
 }
 
@@ -277,20 +298,32 @@ const outDir = path.resolve(".silhouettes");
 fs.mkdirSync(outDir, { recursive: true });
 
 for (const slug of slugs) {
-  const keys = models.get(slug);
-  if (!keys?.length) {
+  const byCity = models.get(slug);
+  if (!byCity) {
     console.warn(`✗ ${slug}: no STL/GLB under */${slug}/`);
     continue;
   }
-  const topM = TOP_OVERRIDE ?? TOP_M[slug] ?? (await heightFromDb(slug));
-  if (!topM) {
-    console.warn(`✗ ${slug}: no height — pass --top <metres> or set buildings.height_m`);
-    continue;
-  }
+  const row = await buildingRow(slug);
+  const keys = pickModel(slug, byCity, row.city);
+  if (!keys) continue;
+  const known = TOP_OVERRIDE ?? TOP_M[slug] ?? row.height;
+  // No height anywhere yet: draw it at DEFAULT_TOP_M so the lineup still shows its
+  // real outline; re-run once buildings.height_m is set to get the true scale.
+  const topM = known ?? DEFAULT_TOP_M;
+  if (!known) console.warn(`  ${slug}: no height — drawn at the ${DEFAULT_TOP_M} m default`);
   const tris: Float32Array[] = [];
   for (const key of keys) {
     const buf = await download(key);
     tris.push(/\.glb$/i.test(key) ? await parseGlb(buf) : parseStl(buf));
+  }
+  // Stand models that arrive Y-up / on a side the same way the Studio does.
+  const down = detectDown(tris);
+  if (down.z !== -1) {
+    const q = zUpQuaternion(down), v = new THREE.Vector3();
+    for (const t of tris) for (let i = 0; i < t.length; i += 3) {
+      v.set(t[i], t[i + 1], t[i + 2]).applyQuaternion(q);
+      t[i] = v.x; t[i + 1] = v.y; t[i + 2] = v.z;
+    }
   }
   const { mask, W, H } = rasterise(tris, ANGLE ?? ANGLE_DEG[slug] ?? 0);
   const svg = toSvg(traceLoops(mask, W, H), W, H, topM, slug);
